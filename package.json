@@ -1,0 +1,21 @@
+{
+  "name": "bing-rewards-automator",
+  "version": "1.0.0",
+  "description": "Local Playwright automation tool for performing natural Bing searches for Microsoft Rewards on Windows.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "login": "node src/index.js --login",
+    "pc": "node src/index.js --pc-only",
+    "mobile": "node src/index.js --mobile-only",
+    "debug": "node src/index.js --headed"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "playwright": "^1.50.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
