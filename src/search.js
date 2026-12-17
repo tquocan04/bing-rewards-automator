@@ -1,6 +1,7 @@
 import { BING_URL, BROWSER_PROFILES, config, log, randomInt, sleep } from './config.js';
 import { dismissConsentBanner } from './browser.js';
 import { markKeywordUsed } from './keywords.js';
+import { fetchRewardsSearchPoints, formatPointsSummary } from './rewards.js';
 
 const SEARCH_INPUT_SELECTOR = '#sb_form_q';
 
@@ -164,16 +165,31 @@ async function executeSingleSearch(page, query) {
  *   usedMap: Record<string, string>
  * }} params
  */
-export async function runSearchRoutine({ context, page, mode, keywords, usedMap }) {
+export async function runSearchRoutine({
+  context,
+  page,
+  mode,
+  keywords,
+  usedMap,
+  startOffset = 0,
+  targetTotal = keywords.length,
+  onSearchSuccess = null,
+  onPointsMaxed = null,
+}) {
   const label = BROWSER_PROFILES[mode].label;
   const total = keywords.length;
+  const displayTotal = Math.max(targetTotal, startOffset + total);
 
   if (total === 0) {
-    log(`[${label}] No searches scheduled. Skipping.`);
+    log(`[${label}] No remaining searches scheduled. Skipping.`);
     return;
   }
 
-  log(`[${label}] Starting ${total} automated Bing search(es)...`);
+  log(
+    `[${label}] Starting ${total} automated Bing search(es)${
+      startOffset > 0 ? ` (resuming from ${startOffset}/${displayTotal})` : ''
+    }...`
+  );
 
   // Make sure we start on Bing
   if (!page.url().includes('bing.com')) {
@@ -184,44 +200,85 @@ export async function runSearchRoutine({ context, page, mode, keywords, usedMap 
 
   for (let i = 0; i < total; i += 1) {
     const query = keywords[i];
-    const index = i + 1;
-    const isLast = index === total;
+    const runIndex = i + 1;
+    const displayIndex = startOffset + runIndex;
+    const isLast = runIndex === total;
 
     try {
       await executeSingleSearch(page, query);
       await markKeywordUsed(usedMap, query);
+      if (onSearchSuccess) {
+        await onSearchSuccess();
+      }
 
       // Human-like reading behavior on search results
       await performRandomScrolling(page);
-      await maybeClickOrganicResult(context, page, `${label} ${index}/${total}`);
+      await maybeClickOrganicResult(context, page, `${label} ${displayIndex}/${displayTotal}`);
+
+      // Periodically check live Microsoft Rewards points and stop early if maxed out
+      const shouldCheckPoints =
+        config.pointsCheckInterval > 0 && runIndex % config.pointsCheckInterval === 0;
+
+      if (shouldCheckPoints) {
+        const points = await fetchRewardsSearchPoints(context);
+        if (points) {
+          log(
+            `[${label} ${displayIndex}/${displayTotal}] Rewards points check (${points.source}): ${formatPointsSummary(points)}`
+          );
+          const modePoints = mode === 'desktop' ? points.pc : points.mobile;
+          if (modePoints && modePoints.current >= modePoints.max) {
+            log(
+              `[${label}] Daily Rewards cap reached (${modePoints.current}/${modePoints.max})! Stopping ${label} searches early.`
+            );
+            if (onPointsMaxed) {
+              await onPointsMaxed();
+            }
+            return { stoppedEarlyByPointsCap: true };
+          }
+        }
+      }
 
       if (isLast) {
-        log(`[${label} ${index}/${total}] Searched: "${query}" | Completed`);
+        log(`[${label} ${displayIndex}/${displayTotal}] Searched: "${query}" | Completed`);
         break;
       }
 
       // Check optional cooldown-friendly batching
       const hitBatchBoundary =
-        config.batchSize > 0 && config.batchPauseMin > 0 && index % config.batchSize === 0;
+        config.batchSize > 0 && config.batchPauseMin > 0 && displayIndex % config.batchSize === 0;
 
       if (hitBatchBoundary) {
         const pauseMs = config.batchPauseMin * 60 * 1_000;
         log(
-          `[${label} ${index}/${total}] Searched: "${query}" | Batch of ${config.batchSize} complete. Pausing ${config.batchPauseMin}m for cooldown...`
+          `[${label} ${displayIndex}/${displayTotal}] Searched: "${query}" | Batch of ${config.batchSize} complete. Pausing ${config.batchPauseMin}m for cooldown...`
         );
         await sleep(pauseMs);
       } else {
         const delaySec = randomInt(config.minDelaySec, config.maxDelaySec);
-        log(`[${label} ${index}/${total}] Searched: "${query}" | Waiting ${delaySec}s`);
+        log(
+          `[${label} ${displayIndex}/${displayTotal}] Searched: "${query}" | Waiting ${delaySec}s`
+        );
         await sleep(delaySec * 1_000);
       }
     } catch (err) {
-      log(`[${label} ${index}/${total}] Failed to search "${query}": ${err.message}`);
+      log(
+        `[${label} ${displayIndex}/${displayTotal}] Failed to search "${query}": ${err.message}`
+      );
+
+      // If the browser/page was closed (e.g. after system sleep or crash), exit cleanly so
+      // Task Scheduler can restart and resume from daily_progress.json.
+      if (
+        page.isClosed() ||
+        /Target page, context or browser has been closed|Browser has been closed/i.test(err.message)
+      ) {
+        throw new Error(`Browser context closed unexpectedly during ${label} routine.`);
+      }
+
       // Recover back to Bing homepage before attempting the next query
       await page.goto(BING_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
       await sleep(randomInt(3_000, 6_000));
     }
   }
 
-  log(`[${label}] Finished all ${total} search(es).`);
+  log(`[${label}] Finished ${total} search(es) (${startOffset + total}/${displayTotal} today).`);
 }

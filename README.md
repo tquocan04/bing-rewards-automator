@@ -92,8 +92,11 @@ Follow these steps to run the tool automatically every day in the background:
    - Select **Run whether user is logged on or not** (recommended so no PowerShell window ever flashes on screen; Windows will prompt for your account password when saving) — *or* select **Run only when user is logged on** and check **Hidden**.
    - Check **Hidden**.
 4. **Triggers tab:**
-   - Click **New...**
-   - Choose **Daily**, set your preferred start time (e.g., `09:00:00 AM`), recur every `1` day, and click **OK**.
+   - Click **New...** → Choose **Daily**, set your preferred start time (e.g., `08:00:00 AM`), recur every `1` day.
+   - Under **Advanced settings**, check **Repeat task every:** `30 minutes` (or `1 hour`) **for a duration of:** `1 day`, then click **OK**.
+   - *(Recommended for auto-resume after Shutdown/Restart)* Click **New...** again → Choose **At log on**, check **Delay task for:** `1 minute`, and click **OK**.
+   - *(Optional for instant wake-from-Sleep resume)* Click **New...** → Choose **On an event** → **Log:** `System`, **Source:** `Power-Troubleshooter`, **Event ID:** `1`, check **Delay task for:** `1 minute`, and click **OK**.
+   - *Note:* Daily progress is checkpointed in `./data/daily_progress.json`. If today's quota is already finished, extra triggers exit in <1 second without launching Chromium; if interrupted by sleep or shutdown, they automatically resume from the exact remaining PC/Mobile searches.
 5. **Actions tab:**
    - Click **New...**
    - **Action:** `Start a program`

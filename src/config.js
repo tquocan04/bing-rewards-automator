@@ -33,6 +33,7 @@ export const PATHS = {
   dataDir: path.join(rootDir, 'data'),
   usedKeywordsFile: path.join(rootDir, 'data', 'used_keywords.json'),
   customKeywordsFile: path.join(rootDir, 'data', 'custom_keywords.txt'),
+  dailyProgressFile: path.join(rootDir, 'data', 'daily_progress.json'),
 };
 
 export const BING_URL = 'https://www.bing.com';
@@ -57,6 +58,7 @@ export const config = {
   ),
   keywordMode,
   trendsGeo,
+  pointsCheckInterval: parseNonNegativeInt(process.env.POINTS_CHECK_INTERVAL, 15),
   keywordRetentionDays: 30,
   typingMinDelayMs: 50,
   typingMaxDelayMs: 150,
@@ -95,6 +97,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
   const pcOnly = flags.has('--pc-only');
   const mobileOnly = flags.has('--mobile-only');
   const headed = flags.has('--headed');
+  const force = flags.has('--force');
   const help = flags.has('--help') || flags.has('-h');
 
   if (pcOnly && mobileOnly) {
@@ -106,8 +109,17 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     pcOnly,
     mobileOnly,
     headed,
+    force,
     help,
   };
+}
+
+/**
+ * Format the current local date as YYYY-MM-DD for daily progress tracking.
+ */
+export function getLocalDateKey(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 /**

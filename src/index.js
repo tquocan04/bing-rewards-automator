@@ -2,6 +2,8 @@ import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { BING_URL, config, log, logError, parseCliArgs } from './config.js';
 import { getKeywords, loadUsedKeywords } from './keywords.js';
+import { loadDailyProgress, markModeCompleted, recordSearchCompletion } from './progress.js';
+import { fetchRewardsSearchPoints, formatPointsSummary } from './rewards.js';
 import {
   closeContextSafely,
   dismissConsentBanner,
@@ -26,6 +28,7 @@ Options:
   --pc-only       Run only desktop (PC) searches
   --mobile-only   Run only mobile searches
   --headed        Show the browser window during automated searches (for debugging)
+  --force         Ignore today's saved progress checkpoint and run full search counts
   --help, -h      Show this help message
 `);
 }
@@ -68,19 +71,51 @@ async function runLoginMode() {
  */
 async function runAutomatedMode(flags) {
   const headless = !flags.headed;
-  const runPc = !flags.mobileOnly && config.pcSearchCount > 0;
-  const runMobile = !flags.pcOnly && config.mobileSearchCount > 0;
+  const runPcRequested = !flags.mobileOnly && config.pcSearchCount > 0;
+  const runMobileRequested = !flags.pcOnly && config.mobileSearchCount > 0;
 
-  if (!runPc && !runMobile) {
+  if (!runPcRequested && !runMobileRequested) {
     log('Both PC and Mobile search counts are 0 or excluded by flags. Nothing to do.');
     return;
   }
 
-  const pcCount = runPc ? config.pcSearchCount : 0;
-  const mobileCount = runMobile ? config.mobileSearchCount : 0;
+  const dailyProgress = await loadDailyProgress();
 
+  const pcTarget = runPcRequested ? config.pcSearchCount : 0;
+  const mobileTarget = runMobileRequested ? config.mobileSearchCount : 0;
+
+  const pcStartOffset = flags.force ? 0 : Math.min(dailyProgress.pcDone, pcTarget);
+  const mobileStartOffset = flags.force ? 0 : Math.min(dailyProgress.mobileDone, mobileTarget);
+
+  const pcCount = flags.force
+    ? pcTarget
+    : dailyProgress.pcCompleted
+      ? 0
+      : Math.max(0, pcTarget - dailyProgress.pcDone);
+  const mobileCount = flags.force
+    ? mobileTarget
+    : dailyProgress.mobileCompleted
+      ? 0
+      : Math.max(0, mobileTarget - dailyProgress.mobileDone);
+
+  if (pcCount === 0 && mobileCount === 0) {
+    log(
+      `Today's search quota (${dailyProgress.date}) is already complete (PC: ${dailyProgress.pcDone}/${config.pcSearchCount}${
+        dailyProgress.pcCompleted ? ' [maxed]' : ''
+      }, Mobile: ${dailyProgress.mobileDone}/${config.mobileSearchCount}${
+        dailyProgress.mobileCompleted ? ' [maxed]' : ''
+      }). Exiting.`
+    );
+    return;
+  }
+
+  const isResuming = !flags.force && (dailyProgress.pcDone > 0 || dailyProgress.mobileDone > 0);
   log(
-    `Starting Bing Rewards Automator (mode: ${headless ? 'headless' : 'headed'} | PC: ${pcCount}, Mobile: ${mobileCount} | Delay: ${config.minDelaySec}-${config.maxDelaySec}s${
+    `${isResuming ? 'Resuming' : 'Starting'} Bing Rewards Automator (mode: ${
+      headless ? 'headless' : 'headed'
+    } | Remaining PC: ${pcCount}/${pcTarget}, Mobile: ${mobileCount}/${mobileTarget} | Delay: ${
+      config.minDelaySec
+    }-${config.maxDelaySec}s${
       config.batchSize > 0 && config.batchPauseMin > 0
         ? ` | Batch: ${config.batchSize} / ${config.batchPauseMin}m pause`
         : ''
@@ -95,7 +130,7 @@ async function runAutomatedMode(flags) {
   let sessionVerified = false;
 
   // Phase 1: Desktop (PC) searches
-  if (runPc) {
+  if (pcCount > 0) {
     const { context, page } = await launchPersistentBrowser('desktop', { headless });
     activeContext = context;
 
@@ -113,13 +148,37 @@ async function runAutomatedMode(flags) {
         `Session verified${session.accountName ? ` as "${session.accountName}"` : ''} (${session.reason}).`
       );
 
-      await runSearchRoutine({
-        context,
-        page,
-        mode: 'desktop',
-        keywords: pcKeywords,
-        usedMap,
-      });
+      let skipPc = false;
+      if (!flags.force && config.pointsCheckInterval > 0) {
+        const initialPoints = await fetchRewardsSearchPoints(context);
+        if (initialPoints) {
+          log(`Initial Rewards points (${initialPoints.source}): ${formatPointsSummary(initialPoints)}`);
+          if (initialPoints.pc && initialPoints.pc.current >= initialPoints.pc.max) {
+            log(
+              `[PC] Already at daily Rewards cap (${initialPoints.pc.current}/${initialPoints.pc.max}). Skipping straight to Mobile.`
+            );
+            await markModeCompleted(dailyProgress, 'desktop');
+            skipPc = true;
+          }
+          if (initialPoints.mobile && initialPoints.mobile.current >= initialPoints.mobile.max) {
+            await markModeCompleted(dailyProgress, 'mobile');
+          }
+        }
+      }
+
+      if (!skipPc) {
+        await runSearchRoutine({
+          context,
+          page,
+          mode: 'desktop',
+          keywords: pcKeywords,
+          usedMap,
+          startOffset: pcStartOffset,
+          targetTotal: pcTarget,
+          onSearchSuccess: () => recordSearchCompletion(dailyProgress, 'desktop'),
+          onPointsMaxed: () => markModeCompleted(dailyProgress, 'desktop'),
+        });
+      }
     } finally {
       await closeContextSafely(context);
       activeContext = null;
@@ -127,7 +186,8 @@ async function runAutomatedMode(flags) {
   }
 
   // Phase 2: Mobile searches (reusing the exact same ./user_data directory)
-  if (runMobile) {
+  const shouldRunMobile = mobileCount > 0 && (flags.force || !dailyProgress.mobileCompleted);
+  if (shouldRunMobile) {
     const { context, page } = await launchPersistentBrowser('mobile', { headless });
     activeContext = context;
 
@@ -145,13 +205,39 @@ async function runAutomatedMode(flags) {
         );
       }
 
-      await runSearchRoutine({
-        context,
-        page,
-        mode: 'mobile',
-        keywords: mobileKeywords,
-        usedMap,
-      });
+      let skipMobile = false;
+      if (!flags.force && config.pointsCheckInterval > 0) {
+        const mobileCheckPoints = await fetchRewardsSearchPoints(context);
+        if (mobileCheckPoints) {
+          log(
+            `Rewards points before Mobile (${mobileCheckPoints.source}): ${formatPointsSummary(mobileCheckPoints)}`
+          );
+          if (
+            mobileCheckPoints.mobile &&
+            mobileCheckPoints.mobile.current >= mobileCheckPoints.mobile.max
+          ) {
+            log(
+              `[Mobile] Already at daily Rewards cap (${mobileCheckPoints.mobile.current}/${mobileCheckPoints.mobile.max}). Stopping.`
+            );
+            await markModeCompleted(dailyProgress, 'mobile');
+            skipMobile = true;
+          }
+        }
+      }
+
+      if (!skipMobile) {
+        await runSearchRoutine({
+          context,
+          page,
+          mode: 'mobile',
+          keywords: mobileKeywords,
+          usedMap,
+          startOffset: mobileStartOffset,
+          targetTotal: mobileTarget,
+          onSearchSuccess: () => recordSearchCompletion(dailyProgress, 'mobile'),
+          onPointsMaxed: () => markModeCompleted(dailyProgress, 'mobile'),
+        });
+      }
     } finally {
       await closeContextSafely(context);
       activeContext = null;
